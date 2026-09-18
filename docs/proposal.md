@@ -78,18 +78,42 @@ stops working unless something appends newer cycles first.
   slowly with the current reader.
 - Only one cycle is present. A forecast product wants the last several cycles side by side.
 
+## Update, 13 September 2026: this is now a scheduled product
+
+Items 1 and 2 below are done. The work moved to the `metoffice` org as a rolling archive:
+
+- **Repo** `metoffice/mogreps-g`, a rolling **30-day window** (120 cycles) rather than one cycle.
+- **Schedule** a Modal app, `0 3,9,15,21 * * *` UTC. Measured across six cycles, the first file of a
+  cycle lands T+6h15m after run time and the last at T+8h20m, stable to within 20 minutes — so T+9h,
+  not the T+11h guessed above. There is no completion marker in the bucket, so the job gates on the
+  object count (11,521 single-level files).
+- **Expiry** `forecast_reference_time` is a fixed ring of 120 slots. A slot is overwritten by the
+  cycle 30 days later, about a day before the Met Office deletes the files it pointed at. Sized below
+  the ~31-day retention on purpose; at 124 the overwrite would race the deletion.
+- **Manifests** split one shard per init time per array. Without it, one array's manifest spans the
+  whole ring (~25M refs, ~450 MB) and every write rewrites all of it.
+- **History** expired at 7 days and garbage collected weekly. A snapshot older than the source
+  retention is unreadable anyway — every virtual chunk in it 404s — so keeping it buys nothing.
+
+Two things worth flagging that were not obvious going in:
+
+- `Session.shift_array` exists and does what "reindex" suggests, but it re-keys *every* reference in
+  an array, so a shift-based roll-off would cost ~2B rewrites per ingest. Manifest splitting does not
+  reduce it. Hence the ring.
+- xarray silently drops index coordinates on a region write ("can't modify indexes with region
+  writes"), so `forecast_reference_time` has to be written directly rather than through xarray.
+
 ## Proposal
 
 Do now:
 
-1. Use this repo in the Snowflake and Met Office scoping session this week.
-2. Schedule the script to append each new cycle about 11 hours after run time, and drop cycles older
-   than 28 days. The layout already supports it. A GitHub Actions cron or a jobroni job in eu-west-2
-   both work; London cuts the run to minutes per cycle.
+1. ~~Use this repo in the Snowflake and Met Office scoping session this week.~~
+2. ~~Schedule the script to append each new cycle.~~ Done, see above.
 3. Tune the HDF reader block size so a parse reads metadata only. This is the single biggest speedup
    and also unblocks the level diagnostics.
 4. Add the level diagnostics for the 5 most asked variables (temperature, humidity, wind speed,
-   geopotential height, wet bulb potential temperature) once the manifest cost is known.
+   geopotential height, wet bulb potential temperature) once the manifest cost is known. All 21 would
+   be ~119M refs per cycle, roughly 7x the surface data, so this wants item 3 first.
 5. The data viewer already tiles this repo. Record how long a tile takes at zoom levels 0 to 4. That
    number decides whether the demo also needs a rechunked copy of a few hero variables.
 

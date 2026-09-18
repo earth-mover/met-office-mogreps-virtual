@@ -1,6 +1,7 @@
-# Concurrent manifest fetches truncate on metoffice/mogreps-g
+# Concurrent object fetches truncate on metoffice/mogreps-g
 
-**Status:** reproducible on icechunk 2.2.0 and 2.2.2, as of 2026-09-18.
+**Status:** reproducible on icechunk 2.2.0 and 2.2.2, from the client library and from Arraylake's
+own server-side job, as of 2026-09-18.
 **Impact:** every whole-repo maintenance operation is unavailable. Nothing unreachable can be
 reclaimed, and the repo cannot be migrated to a different manifest-splitting layout.
 
@@ -100,12 +101,60 @@ only routes left are waiting for the rolling retention window to age every slot 
 the archive from source. That turns a tuning mistake into either a month of degraded operation or a
 full re-ingest.
 
-## Suggested next step for this deployment
+## The server-side path fails too
 
-Arraylake exposes server-side maintenance on the repo itself -- `optimization_config` currently
-reads `{"window": null, "gc_config": null, "expiration_config": null}`. If that path runs GC inside
-the platform with backend-appropriate tuning, it is likely to succeed where the client library does
-not, and it is the natural home for this anyway rather than a cron of our own.
+Arraylake's own maintenance flow was enabled on the repo and ran on **2026-09-18**. It fails in the
+same phase, so the fault is in icechunk against this bucket and not in how we were calling it.
+
+| | |
+| --- | --- |
+| job | `garbage_collect_icechunk_repository` on `jobroni.worker.server-primary` |
+| image | `abd130133`, icechunk 2.2.2 |
+| host | `c6g.8xlarge`, 32 vCPU, us-east-1 (cross-region to R2) |
+| attempts | 16:43:12, 16:47:15, 16:53:15, 17:06:45 UTC -- all failed, 4-13 min each, then gave up |
+
+Snapshot expiry immediately before it, at 16:36:42, started and finished inside the same second.
+
+```
+icechunk.StorageError: repository error I/O error: I/O error: streaming error:
+  error reading a body from connection: Connection reset by peer (os error 104)
+
+context:
+   0: icechunk::asset_manager::fetch_snapshot
+           with snapshot_id=BAD4446K1WXDKRY77Y8G
+             at icechunk/src/asset_manager.rs:1470
+   1: icechunk::ops::gc::find_retained
+             at icechunk/src/ops/gc.rs:273
+```
+
+raised out of `arraylake_api/jobs_v2/gc.py:219` -> `Repository.garbage_collect_async`.
+
+Two things are new here, and both widen the bug rather than narrow it:
+
+- **It is a snapshot, not a manifest.** Every client-side failure died in `fetch_manifest` on a
+  3-4 MB object, which made "R2 truncates large bodies" a plausible story. `fetch_snapshot` blows up
+  the same way, so size of the object is not the trigger -- the concurrent bulk read is.
+- **The transport error is now an explicit RST** (`Connection reset by peer`) rather than a silently
+  short body (`end of file before message length reached`). Same phase, same walk, two different
+  ways for the connection to die under it.
+
+Each of the four attempts died on a **different** snapshot -- `TVBN1PH84P3CF7JDYSNG`,
+`SCVNEWZ4R2VXD4F16JTG`, `6MJK6N0Y8D1NF16C5VBG`, `BAD4446K1WXDKRY77Y8G` -- which rules out a single
+bad object from the server side as well as the client side.
+
+For the record, these four attempts were the *only* GC runs anywhere on the platform in the
+surrounding two days, so there is no contemporaneous success on another bucket to compare against.
+The nearest signal is 2026-09-13, when ~50 repos across several orgs abandoned GC with
+`exceeded its time budget` -- a different failure, but not a picture of a healthy subsystem.
+
+## Where that leaves it
+
+Both entry points are exhausted: the client library and the platform's own job fail identically, on
+the same walk, against the same bucket. This needs an icechunk fix, so the next step is an upstream
+issue with the evidence above rather than another tuning attempt on our side.
+
+Nothing about this blocks ingest or reads. What it blocks is reclaiming storage, so the bucket grows
+monotonically until it is fixed -- the quota is the thing to watch.
 
 ## Reproducing
 

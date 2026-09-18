@@ -59,12 +59,16 @@ COMMON = {
 # that could not be scheduled at this size.
 WORKERS = 64
 
-# Set to None to pause the scheduled ingest, e.g. while a backfill is walking the ring: the cron
-# writes the newest cycles into low slots, which is correct but leaves forecast_reference_time visibly
-# out of order next to the old cycles the backfill is still laying down. Re-enable by restoring the
-# Cron and redeploying -- and run a catch-up backfill first, or the slots the cron would have filled
-# while paused stay stale until the ring comes round again 30 days later.
-INGEST_SCHEDULE = None  # modal.Cron("0 3,9,15,21 * * *", timezone="UTC") -- T+9h after each run time
+# T+9h after each run time (18/00/06/12Z), which clears the observed T+6h15m..T+8h20m landing window
+# with margin. `ingest_cycle` with no argument takes the newest cycle whose files have all landed, so
+# the schedule and the completeness gate agree without the cron naming cycles itself.
+#
+# Set this back to None to pause, e.g. while a backfill is still walking up to the present: the cron
+# ingests the *newest* cycle, so running it alongside a backfill interleaves a high slot among the low
+# ones the backfill is still filling. Whenever it has been paused, ingest the skipped cycles before
+# re-enabling -- the axis is append-only, so a slot jumped over stays empty rather than being
+# revisited. (Was paused 2026-09-14..09-18 for exactly that reason.)
+INGEST_SCHEDULE = modal.Cron("0 3,9,15,21 * * *", timezone="UTC")
 
 
 @app.function(

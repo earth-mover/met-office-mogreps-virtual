@@ -26,9 +26,10 @@ SECRET_NAME = "mogreps-g-ingest"  # project-scoped: the workspace's `arraylake-t
 ORG, REPO = "metoffice", "mogreps-g"
 HISTORY_DAYS = 7
 
-# (group, slot) pairs expired per ingest. Steady state needs 6 -- one slot across six groups --
-# so this drains a backlog at ~2 slots/cycle while keeping the expiry tail of a run bounded.
-EXPIRE_SLOTS_PER_RUN = 12
+# Wall-clock budget for one expiry run. Per-slot cost spans ~80 s (a two-array group) to over an
+# hour (`surface`, 50 arrays), so a slot count cannot bound a run -- only elapsed time can. Two
+# hours from a 00/06/12/18 start always finishes well before the next ingest at 03/09/15/21.
+EXPIRE_BUDGET_SECONDS = 7200
 
 
 def pep723_dependencies(path: Path) -> list[str]:
@@ -88,14 +89,12 @@ INGEST_SCHEDULE = modal.Cron("0 3,9,15,21 * * *", timezone="UTC")
     **COMMON,
 )
 def ingest_cycle(cycle: str | None = None, fresh: bool = False) -> str:
-    """Ingest one cycle, then expire the far end. Defaults to the newest cycle that has fully landed.
+    """Ingest one cycle. Defaults to the newest cycle whose files have all landed.
 
     `fresh` resets main to the root-attributes snapshot first, keeping the archive origin but dropping
     every array. Needed only to recover from a repo seeded with truncated data, since the shared
     coordinates take their shape from whichever cycle created them.
     """
-    from arraylake import Client
-
     import virtualize_met_office_mogreps_g as mog
 
     args = mog.parse_args(
@@ -106,25 +105,46 @@ def ingest_cycle(cycle: str | None = None, fresh: bool = False) -> str:
         ]
     )
     mog.run(args)
-
-    # Expire the far end of the axis in the same job that extends the near end. The init axis is
-    # append-only -- `slot_of` has no modulo -- so nothing ever revisits an old slot and reclaims it.
-    # Left alone, every cycle adds one slot at the top and silently strands one at the bottom whose
-    # source the Met Office has deleted, and the tip advertises virtual references that 404.
-    #
-    # This is not icechunk's garbage collection and does not depend on it: `expire_slot` deletes chunk
-    # prefixes from the tip via `store.delete_dir`, which is a metadata operation. It makes the repo
-    # honest (expired slots read as fill value, status 101); reclaiming the bytes is GC's job, later.
-    # Capped per run: one slot crosses the retention edge per cycle in steady state, so the headroom
-    # is only there to drain a backlog over a few runs rather than stall one ingest for hours.
-    oldest = mog.available_cycles()[0]
-    freed = mog.expire_before(
-        Client(service_uri=mog.PROD_URI).get_repo(f"{ORG}/{REPO}"),
-        mog.cycle_time(oldest),
-        max_slots=EXPIRE_SLOTS_PER_RUN,
-    )
-    print(f"expiry: oldest surviving source {oldest}, freed {freed} arrays", flush=True)
     return cycle or "latest"
+
+
+@app.function(
+    # Three hours after each ingest fire, landing in the middle of the ~5.5 h gap between them.
+    schedule=modal.Cron("0 0,6,12,18 * * *", timezone="UTC"),
+    cpu=(4, 16),
+    memory=(16384, 65536),
+    timeout=10800,
+    # No retries on purpose. Expiry is idempotent and resumable -- `already_expired` skips finished
+    # slots -- so the next scheduled run picks up for free. A retry would only re-enter a job that ran
+    # out of budget and get killed the same way.
+    max_containers=1,
+    **COMMON,
+)
+def expire_aged_slots(budget_seconds: float = EXPIRE_BUDGET_SECONDS) -> int:
+    """Delete chunk references whose Met Office source has aged out of the bucket.
+
+    The init axis is append-only -- `slot_of` has no modulo -- so nothing ever revisits an old slot.
+    Every cycle adds one at the top and strands one at the bottom whose source has been deleted; left
+    alone the tip advertises virtual references that 404.
+
+    Deliberately NOT part of `ingest_cycle`. Expiring one slot of `surface` rewrites ~50 manifest
+    shards and takes over an hour, while a two-array group takes ~80 s. Bolted onto an ingest with a
+    1 h timeout and two retries, that tail blew the timeout and re-ran the whole 27-minute ingest.
+    Separate function, own budget, no retries.
+
+    This is not icechunk garbage collection and does not wait on it: `expire_slot` deletes chunk
+    prefixes from the tip, a metadata operation. It makes the repo honest -- expired slots read as
+    fill value and are flagged 101 -- while reclaiming the bytes stays GC's job.
+    """
+    from arraylake import Client
+
+    import virtualize_met_office_mogreps_g as mog
+
+    repo = Client(service_uri=mog.PROD_URI).get_repo(f"{ORG}/{REPO}")
+    oldest = mog.available_cycles()[0]
+    freed = mog.expire_before(repo, mog.cycle_time(oldest), budget_seconds=budget_seconds)
+    print(f"expiry: oldest surviving source {oldest}, freed {freed} arrays", flush=True)
+    return freed
 
 
 @app.function(

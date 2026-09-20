@@ -707,7 +707,12 @@ def expired_slots(repo: ic.Repository, oldest_kept: datetime) -> list[tuple[str,
     return due
 
 
-def expire_before(repo: ic.Repository, oldest_kept: datetime, max_slots: int | None = None) -> int:
+def expire_before(
+    repo: ic.Repository,
+    oldest_kept: datetime,
+    max_slots: int | None = None,
+    budget_seconds: float | None = None,
+) -> int:
     """Expire slots whose sources have aged out, one commit per (group, slot).
 
     Committing per slot is not a stylistic choice. A slot prefix covers every lead, member and grid
@@ -720,11 +725,20 @@ def expire_before(repo: ic.Repository, oldest_kept: datetime, max_slots: int | N
     exactly one slot crosses the edge per cycle -- so a backlog drains over several runs instead of
     turning one scheduled ingest into an hours-long job.
     """
+    import time
+
     due = expired_slots(repo, oldest_kept)
     if max_slots is not None:
         due = due[:max_slots]
-    freed = 0
+    started, freed = time.monotonic(), 0
     for group_name, slot in due:
+        # Check the budget before starting a slot, never mid-slot: a slot is one commit, and abandoning
+        # it halfway just throws the work away. Cost per slot ranges from ~80s for a two-array group to
+        # well over an hour for `surface`, so a count-based cap cannot bound a run's duration -- only
+        # stopping on elapsed time can.
+        if budget_seconds is not None and time.monotonic() - started > budget_seconds:
+            print(f"expiry budget spent after {freed} arrays; {len(due)} pairs were due", flush=True)
+            break
         session = repo.writable_session("main")
         n = expire_slot(session, group_name, slot)
         if n:

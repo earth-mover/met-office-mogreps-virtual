@@ -87,7 +87,7 @@ COORD_INIT_CHUNK = 4096
 # Population tracking, one uint8 cell per (init, lead) per variable, in a `status` subgroup beside the
 # data. Vocabulary is shared with the other Earthmover archives (see earthmover-public/ifs-hres-archive-2)
 # so tooling reads the same flags everywhere. The fill value does the heavy lifting: a cell nobody has
-# written already reads as not_yet_populated, so an empty ring slot is self-describing at zero cost.
+# written already reads as not_yet_populated, so an unwritten slot is self-describing at zero cost.
 STATUS_GROUP = "status"
 STATUS_VALID = 0
 STATUS_PENDING = 100  # fill value
@@ -675,19 +675,61 @@ def expire_slot(session: ic.Session, group_name: str, slot: int) -> int:
     return freed
 
 
-def expire_before(repo: ic.Repository, oldest_kept: datetime) -> int:
-    """Expire every slot whose cycle is older than the Met Office retention window."""
-    session = repo.writable_session("main")
-    root = zarr.open_group(session.store, mode="a")
+def already_expired(session: ic.Session, group_name: str, slot: int) -> bool:
+    """Has this slot already been expired? Read it off the status array rather than re-deleting.
+
+    Expiry is called after every ingest, so without this the cutoff would sweep the whole aged-out
+    tail each time -- thousands of no-op prefix deletes and a commit per cycle that changes nothing.
+    Only the one slot that newly crossed the retention edge should do any work.
+    """
+    group = zarr.open_group(session.store, path=group_name, mode="r")
+    if STATUS_GROUP not in group:
+        return False
+    status = group[STATUS_GROUP]
+    for name, array in status.arrays():
+        if array.ndim == 2 and slot < array.shape[0]:
+            return bool((array[slot, :] == STATUS_UNAVAILABLE).all())
+    return False
+
+
+def expired_slots(repo: ic.Repository, oldest_kept: datetime) -> list[tuple[str, int]]:
+    """Which (group, slot) pairs are past the retention edge and not already expired."""
+    session = repo.readonly_session("main")
+    root = zarr.open_group(session.store, mode="r")
     cutoff = np.datetime64(oldest_kept.replace(tzinfo=None), "ns")
-    freed = 0
+    due = []
     for group_name, _ in root.groups():
         times = decode_init_coord(session, group_name)
         for slot, when in enumerate(times):
-            if not np.isnat(when) and when < cutoff:
-                freed += expire_slot(session, group_name, slot)
-    if freed:
-        session.commit(f"expire {freed} arrays with sources older than {oldest_kept:%Y-%m-%d %H:%M}Z")
+            if np.isnat(when) or when >= cutoff or already_expired(session, group_name, slot):
+                continue
+            due.append((group_name, slot))
+    return due
+
+
+def expire_before(repo: ic.Repository, oldest_kept: datetime, max_slots: int | None = None) -> int:
+    """Expire slots whose sources have aged out, one commit per (group, slot).
+
+    Committing per slot is not a stylistic choice. A slot prefix covers every lead, member and grid
+    chunk of an array -- on the order of 246k references -- so batching a whole aged-out tail into one
+    session builds a change set of hundreds of millions of deletions and exhausts memory before it
+    can commit. Per-slot bounds the peak, and makes a long catch-up resumable: `already_expired`
+    skips what previous runs finished, so an interrupted sweep loses at most one slot of work.
+
+    `max_slots` caps a single invocation. The ingest cron passes a small number -- in steady state
+    exactly one slot crosses the edge per cycle -- so a backlog drains over several runs instead of
+    turning one scheduled ingest into an hours-long job.
+    """
+    due = expired_slots(repo, oldest_kept)
+    if max_slots is not None:
+        due = due[:max_slots]
+    freed = 0
+    for group_name, slot in due:
+        session = repo.writable_session("main")
+        n = expire_slot(session, group_name, slot)
+        if n:
+            session.commit(f"expire {group_name} slot {slot} ({n} arrays), source older than {oldest_kept:%Y-%m-%d %H:%M}Z")
+            freed += n
     return freed
 
 

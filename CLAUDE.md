@@ -27,8 +27,12 @@ uv run virtualize_met_office_mogreps_g.py --cycle 2026/09/12/T0600Z --plan
 # end-to-end against a local Icechunk repo — the closest thing to a test
 uv run virtualize_met_office_mogreps_g.py --cycle 2026/09/12/T0600Z --dry-run --limit 3 --leads 8
 
-# several cycles in sequence, to exercise the ring buffer (needs a persistent dry-run repo)
-uv run virtualize_met_office_mogreps_g.py --cycle 2026/09/12/T0600Z --dry-run --dry-run-path /tmp/ring ...
+# several cycles in sequence, to exercise the init axis (needs a persistent dry-run repo)
+uv run virtualize_met_office_mogreps_g.py --cycle 2026/09/12/T0600Z --dry-run --dry-run-path /tmp/axis ...
+
+# the closest thing to a real test: ingests consecutive cycles and asserts the axis stays sorted,
+# grows past the pre-populated window, and expires cleanly
+uv run test_init_axis.py
 
 # real ingest; --cycle defaults to the newest cycle whose files have all landed
 uv run virtualize_met_office_mogreps_g.py --workers 48
@@ -81,38 +85,62 @@ The pipeline is list → inspect → place → build → commit, all in `run()`.
    because CF names collide (several files carry `air_temperature`); the original is kept in the
    `source_variable` attribute.
 
-5. **Commit** (`write_variable`) — one Icechunk commit per variable, into that cycle's ring slot.
+5. **Commit** (`write_variable`) — one Icechunk commit per *cycle*, covering all 81 variables, so a
+   slot is never half-populated.
    Resume is per cycle, not per array: `written_for_cycle` walks ancestry from the tip reading commit
    metadata (`{"cycle", "group", "variable", "slot"}`) until the cycle changes. Modal retries re-run
    the whole input, so a half-finished cycle must resume rather than restart.
 
-### The ring buffer
+### The init axis
 
-`forecast_reference_time` is a fixed-size ring of `RING = 120` slots (30 days), not a growing axis.
-Cycle *k* occupies slot `(cycle_index(k) - origin) % RING`, where `origin` is pinned in root attrs at
-repo creation, so the mapping is reproducible and independent of ingest order.
+`forecast_reference_time` is an **append-only** axis, not a ring. Cycle *k* occupies slot
+`cycle_index(k) - origin`, with no modulo, where `origin` is pinned in root attrs at repo creation.
+Array order is therefore time order, permanently, and the axis grows without bound.
 
-- **Ring size is deliberately below the ~124-cycle source retention.** A slot is overwritten about a
-  day before the Met Office deletes the files it pointed at. Sizing it at 124 would race the deletion
-  and leave the oldest slot dangling. Do not "fix" 120 up to 124.
+This replaced a fixed-size ring of 120 slots (`(cycle_index(k) - origin) % RING`). The ring recycled
+storage for free — slot *s* was overwritten by cycle *s+120* — but it put the axis out of order the
+moment it wrapped, which broke range slicing and confused every consumer. Sortedness won. **Do not
+reintroduce the modulo**; the rest of this section is the price of not having it.
+
 - **Writes use `region=`, never `append_dim`.** virtualizarr appends loadable coordinates too, so with
   `append_dim` each of the 50 variables in a group would append again to `forecast_reference_time`.
   A region write is idempotent. `on_init_axis()` drops static coords first, because a region write
   rejects variables sharing no dimension with the region.
-- **`grow_to_slot`** resizes the whole group while the ring is still filling, so backfill is just
-  sequential slot filling; the coordinate stays sorted until the first wrap. After a wrap it is
-  **unsorted** — consumers need `ds.sortby("forecast_reference_time")` for range slicing.
+- **The axis is pre-populated** out to a horizon past "now" (`window_slots`, `--horizon-hours`), so a
+  backfill writes into slots that already exist and the coordinate reads correctly before any data
+  lands. `ensure_capacity` grows it further when a cycle arrives past the pre-populated window — and
+  must run **before** the region write, not after, or the write hits a zero-length region.
+- **Nothing reclaims an old slot, so expiry has to be explicit.** This is the trap the ring did not
+  have: every cycle adds a slot at the top and strands one at the bottom whose source the Met Office
+  has deleted. Left alone the tip advertises virtual references that 404. `expire_before` runs at the
+  end of every `ingest_cycle` to keep the far end honest.
 - Rejected alternative: `Session.shift_array`. It re-keys every reference in the array, so dropping
   the oldest cycle would cost ~2B rewrites per ingest. Manifest splitting does not help it.
 
 ### Manifest splitting
 
-`manifest_config()` splits manifests one shard per init time per array (`split_sizes` is in *chunks*;
-the init axis is chunked 1). Without it a single array's manifest spans the whole ring (~25M refs,
-~450 MB) and every write rewrites all of it. It is persisted with `save_config()` at repo creation,
-so every later writer and reader inherits it — set it **before** data is written, or a
-`rewrite_manifests()` migration is needed. `max_concurrent_manifest_fetches_during_commit` defaults
-to 1 and must be raised, or ~120 shards update serially.
+`manifest_config()` splits data arrays **4 init times per shard** (`DATA_SPLIT_CYCLES`; `split_sizes`
+is in *chunks*, and the init axis is chunked 1). Without any splitting a single array's manifest spans
+the whole archive (~25M refs, ~450 MB) and every write rewrites all of it.
+
+It started at one shard per init time, which overshot: 56% of shards held a single reference in ~200
+bytes, and per-shard overhead dominated. Two rules fix it, and the no-split rule must come **first**
+because the first matching condition wins:
+
+- **1-D coordinates and everything under `/status/` are never split** — one contiguous, non-virtual
+  chunk each (`UNSPLIT_NAMES`, `COORD_INIT_CHUNK`). These arrays are tiny; sharding them was pure
+  overhead.
+- **Everything else splits at `DATA_SPLIT_CYCLES = 4`.**
+
+In production this took the tip from 23,434 shards to 5,942. Note the consequence for expiry: a shard
+now spans four init times, so expiring one slot *rewrites* the shard rather than dropping it — the
+object only disappears once all four have expired.
+
+Config is persisted with `save_config()` at repo creation, so every later writer and reader inherits
+it — set it **before** data is written, or a `rewrite_manifests()` migration is needed (and that
+migration is itself currently blocked, see `docs/gc-streaming-error.md`).
+`max_concurrent_manifest_fetches_during_commit` defaults to 1 and must be raised, or shards update
+serially.
 
 ### Status arrays
 
@@ -122,18 +150,34 @@ with `earthmover-public/ifs-hres-archive-2`, so don't invent new values: `0` val
 not_yet_populated, `101` unavailable.
 
 `100` is the **fill value**, which is the whole point — an unwritten cell already reads
-"not populated" without anything being stored, so an empty ring slot is self-describing. `mark_status`
-writes `0` after each successful variable write; `flag_expired_slots` in `modal_app.py` writes `101`
-when a slot's source ages out. Being a subgroup, it does not appear in
+"not populated" without anything being stored, so an unwritten slot is self-describing. `mark_status`
+writes `0` after each successful variable write; `expire_slot` writes `101` when a slot's source ages out. Being a subgroup, it does not appear in
 `xr.open_zarr(store, group="surface")`.
 
-### Expiry: two different things
+### Expiry: three different things, often confused
 
-- **Data expiry** is the ring. The tip never references a deleted file.
-- **History expiry** is `housekeeping()` in `modal_app.py`: `expire_snapshots()` then
-  `garbage_collect()` at a 7-day cutoff. Order is mandatory — expire only marks snapshots skipped;
-  nothing is reclaimed until GC runs. History past the source TTL is not just stale, it is
-  unreadable, since every virtual chunk in it 404s.
+1. **Data expiry** — `expire_before` / `expire_slot`, called at the end of every `ingest_cycle`.
+   Deletes aged-out chunk prefixes from the **tip** with `store.delete_dir`, leaves the coordinate in
+   place so the axis stays monotonic, and flags the slot `101` (unavailable). This is what keeps the
+   repo from serving dangling references. It is a metadata operation and **does not depend on GC**.
+2. **Snapshot expiry** — `expire_snapshots()` at a 7-day cutoff, now also configured server-side in
+   Arraylake (`optimization_config.expiration_config`). Affects **history only**; it never touches
+   the tip, so it does nothing about dangling slots.
+3. **Garbage collection** — the only thing that actually reclaims bytes. Order is mandatory: expiry
+   only marks snapshots skipped, nothing is freed until GC runs.
+
+GC is currently **broken** against this repo's R2 bucket, from both the client library and
+Arraylake's own job — see `docs/gc-streaming-error.md`. Until it is fixed storage grows monotonically;
+watch the quota. Nothing else in the list is blocked by it.
+
+**Commit granularity matters here.** `expire_before` commits per `(group, slot)`. A slot prefix
+covers every lead, member and grid chunk of an array (~246k refs), so batching a whole aged-out tail
+into one session builds a change set of hundreds of millions of deletions and dies on memory before
+it can commit. Per-slot bounds the peak and makes a long catch-up resumable.
+
+**Run whole-repo operations on Modal, not a laptop** — expiry, GC, `rewrite_manifests`,
+`chunk_storage_stats`. Spawn on the *deployed* app (`modal.Function.from_name(...).spawn()`);
+`modal run` is ephemeral and dies with the client well before these finish.
 
 ### Constraints that shape the code
 
@@ -156,7 +200,7 @@ when a slot's source ages out. Being a subgroup, it does not appear in
   processes than vCPUs (the work is IO-bound, so oversubscribing buys concurrent ranged GETs), and
   list `["uk", "eu"]` so thin London capacity degrades to slower rather than stalled.
 - **xarray silently drops index coordinates on a region write** (`ds.drop_vars(ds.indexes)`), and CF
-  time units are derived from whichever cycle seeded the array. Both bite the ring: hence
+  time units are derived from whichever cycle seeded the array. Both bite this layout: hence
   `write_init_coord()` and `pin_time_encoding()`. Do not remove either — the failure mode is a
   coordinate that never advances, or values a later read misdecodes, both silent.
 

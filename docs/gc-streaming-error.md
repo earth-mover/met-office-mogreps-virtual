@@ -147,6 +147,27 @@ surrounding two days, so there is no contemporaneous success on another bucket t
 The nearest signal is 2026-09-13, when ~50 repos across several orgs abandoned GC with
 `exceeded its time budget` -- a different failure, but not a picture of a healthy subsystem.
 
+## Ordinary commits hit it too (2026-09-27)
+
+The scheduled `expire_aged_slots` job died at 00:39 UTC in `session.commit`, expiring `surface` slot 46
+-- not GC, not a rewrite, an ordinary commit:
+
+```
+icechunk.StorageError: session error: I/O error: I/O error: streaming error:
+  error reading a body from connection: end of file before message length reached
+
+context:
+   0: icechunk::asset_manager::fetch_manifest
+           with manifest_id=MHG0KHVARJMRZEQVBVD0 manifest_size=7469615
+   1: icechunk::session::commit_inner
+           with expire surface slot 46 (50 arrays) ... max_concurrent_nodes=4
+```
+
+The commit rewrites ~50 shards of ~7.5 MB (four init times per shard since the re-split) at the
+saved `max_concurrent_manifest_fetches_during_commit=32`. It is intermittent: the four `surface`
+slots before it committed cleanly from the same job. `expire_before` now commits at 4 concurrent
+fetches and retries a failed commit up to 3 times; ingest still uses the saved 32.
+
 ## Where that leaves it
 
 Both entry points are exhausted: the client library and the platform's own job fail identically, on

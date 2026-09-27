@@ -426,6 +426,11 @@ def root_attrs(cycle: str, origin: int, slots: int) -> dict[str, object]:
 # regular garbage collection to clear the superseded copies.
 DATA_SPLIT_CYCLES = 4
 
+# Manifest fetches in flight during an expiry commit. The saved config says 32 for ingest; expiry
+# rewrites ~50 large shards per `surface` slot, and at 32 that walk truncates against R2 -- the same
+# failure `rewrite_manifests` hit at 32 and survived at 4.
+EXPIRE_COMMIT_FETCHES = 4
+
 # Arrays that must never be split. Splitting keys off chunk index, not size, so a coordinate or a
 # status array -- one chunk per init time -- yields a shard holding a single reference. At 127 slots
 # that was 13,147 shards of ~200 bytes, 56% of every manifest in the repo, for 0.003 GB of content.
@@ -712,6 +717,8 @@ def expire_before(
     oldest_kept: datetime,
     max_slots: int | None = None,
     budget_seconds: float | None = None,
+    commit_fetches: int = EXPIRE_COMMIT_FETCHES,
+    commit_attempts: int = 3,
 ) -> int:
     """Expire slots whose sources have aged out, one commit per (group, slot).
 
@@ -724,9 +731,18 @@ def expire_before(
     `max_slots` caps a single invocation. The ingest cron passes a small number -- in steady state
     exactly one slot crosses the edge per cycle -- so a backlog drains over several runs instead of
     turning one scheduled ingest into an hours-long job.
+
+    Commits here run at `commit_fetches` concurrent manifest fetches rather than the saved 32, and a
+    commit that dies on a `StorageError` is rebuilt and retried. Expiring a `surface` slot rewrites ~50
+    shards of ~7.5 MB, and against R2 that concurrent read truncates at random (see
+    `docs/gc-streaming-error.md`); one bad read used to cost the slot's whole hour and wait six hours
+    for the next cron. The override is in-memory only, so ingest keeps its saved concurrency.
     """
     import time
 
+    cfg = repo.config
+    cfg.manifest = manifest_config(commit_fetches=commit_fetches)
+    repo = repo.reopen(config=cfg)
     due = expired_slots(repo, oldest_kept)
     if max_slots is not None:
         due = due[:max_slots]
@@ -739,11 +755,24 @@ def expire_before(
         if budget_seconds is not None and time.monotonic() - started > budget_seconds:
             print(f"expiry budget spent after {freed} arrays; {len(due)} pairs were due", flush=True)
             break
-        session = repo.writable_session("main")
-        n = expire_slot(session, group_name, slot)
-        if n:
-            session.commit(f"expire {group_name} slot {slot} ({n} arrays), source older than {oldest_kept:%Y-%m-%d %H:%M}Z")
+        slot_started = time.monotonic()
+        for attempt in range(1, commit_attempts + 1):
+            # A fresh session per attempt: the deletes are cheap metadata, and nothing is gained by
+            # trusting a session whose commit died halfway through fetching manifests.
+            session = repo.writable_session("main")
+            n = expire_slot(session, group_name, slot)
+            if not n:
+                break
+            try:
+                session.commit(f"expire {group_name} slot {slot} ({n} arrays), source older than {oldest_kept:%Y-%m-%d %H:%M}Z")
+            except ic.StorageError as e:
+                if attempt == commit_attempts:
+                    raise
+                print(f"expire {group_name} slot {slot}: commit attempt {attempt} failed, retrying: {str(e).splitlines()[0]}", flush=True)
+                continue
+            print(f"expired {group_name} slot {slot} ({n} arrays) in {time.monotonic() - slot_started:.0f}s", flush=True)
             freed += n
+            break
     return freed
 
 

@@ -175,6 +175,10 @@ covers every lead, member and grid chunk of an array (~246k refs), so batching a
 into one session builds a change set of hundreds of millions of deletions and dies on memory before
 it can commit. Per-slot bounds the peak and makes a long catch-up resumable.
 
+**Expiry commits run at 4 concurrent manifest fetches, not the saved 32**, and retry on
+`StorageError` (`EXPIRE_COMMIT_FETCHES`). A `surface` slot rewrites ~50 large shards, and at 32 that
+read truncates at random against R2 -- the same bug as GC, hitting an ordinary commit.
+
 **Run whole-repo operations on Modal, not a laptop** — expiry, GC, `rewrite_manifests`,
 `chunk_storage_stats`. Spawn on the *deployed* app (`modal.Function.from_name(...).spawn()`);
 `modal run` is ephemeral and dies with the client well before these finish.

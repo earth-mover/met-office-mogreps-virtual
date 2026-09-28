@@ -742,7 +742,11 @@ def expire_before(
 
     cfg = repo.config
     cfg.manifest = manifest_config(commit_fetches=commit_fetches)
+    # `reopen` drops the default commit metadata Arraylake set on open -- the author -- so carry it over
+    # or every expiry commit lands unattributed.
+    author = repo.default_commit_metadata()
     repo = repo.reopen(config=cfg)
+    repo.set_default_commit_metadata(author)
     due = expired_slots(repo, oldest_kept)
     if max_slots is not None:
         due = due[:max_slots]

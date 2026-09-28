@@ -168,7 +168,12 @@ def main() -> None:
         print(f"\nmanifest shards at tip: {len(before)}, {sum(m.num_chunk_refs for m in before)} refs")
 
         # 7. expiring a slot frees its chunks and its manifest, but keeps the axis intact
+        # Arraylake attributes commits through the repo's default commit metadata; expiry reopens the
+        # repo with its own config, and a bare reopen silently drops it.
+        repo.set_default_commit_metadata({"author_email": "test@example.com"})
         freed = mog.expire_before(repo, mog.cycle_at(origin, 1))
+        tip = next(iter(repo.ancestry(branch="main")))
+        assert tip.metadata.get("author_email") == "test@example.com", f"expiry commit lost its author: {tip.metadata}"
         store = repo.readonly_session("main").store
         after = repo.list_manifest_files(repo.lookup_branch("main"))
         # With DATA_SPLIT_CYCLES > 1 a shard spans several init times, so expiring one slot rewrites

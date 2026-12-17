@@ -208,6 +208,36 @@ read truncates at random against R2 -- the same bug as GC, hitting an ordinary c
   `write_init_coord()` and `pin_time_encoding()`. Do not remove either — the failure mode is a
   coordinate that never advances, or values a later read misdecodes, both silent.
 
+## MOGREPS-UK (`--model uk`) — dry-run only, not yet deployed
+
+The same script virtualizes `s3://met-office-uk-ensemble-model-data` (`uk-ensemble/` prefix, same
+filename convention) into `metoffice/mogreps-uk`. `MODELS` in the script holds everything that differs;
+`use_model()` rebinds the module globals and mirrors the choice into `MOGREPS_MODEL` so spawned pool
+workers pick the same bucket. G is the default and its behaviour is unchanged (`--plan` output and
+`test_init_axis.py` reference counts identical before and after).
+
+- **Hourly cycles**, ~780 in the ~32-day window; files land T+1h45m..T+2h40m (the registry page's
+  "10-11 h" is stale). 14,330 objects per cycle, 11,804 single-level (the completeness gate).
+- **Time-lagged ensemble, members change per cycle.** Each run has 3 members whose realization numbers
+  rotate 0..35 every 12 h; the 18-member ensemble is the latest 6 cycles. Stored as a fixed `member`
+  index plus `realization(forecast_reference_time, member)`, written per slot (`members_per_cycle`).
+  Never make realization static for UK: `on_init_axis` would drop it and every slot would silently
+  carry the seeding cycle's numbers. Unwritten rows hold -1 (`REALIZATION_FILL`), written explicitly by
+  `ensure_capacity`, because the array's own fill is 0 — a real member number.
+- **Projected grid**: 970x1042 Lambert azimuthal equal-area on `projection_y/x_coordinate`.
+- **No default origin.** Seed with `--origin`; after that the origin is read from root attrs.
+- `-PT15M` accumulations get their own `surface_PT15M` group (`WINDOW_RE` accepts minutes).
+- `modal_app_uk.py` runs one hourly `tick` (max_containers=1): catch up every complete cycle via
+  `pending_cycles`, then expire with the remaining budget, so ingest and expiry never commit
+  concurrently. A backfill is `tick` with a long budget. `dry_run` measures per-cycle time on Modal
+  without touching Arraylake.
+
+```bash
+uv run virtualize_met_office_mogreps_g.py --model uk --cycle 2026/11/12/T0300Z --plan
+uv run virtualize_met_office_mogreps_g.py --model uk --cycle 2026/11/12/T0300Z --origin 2026/11/12/T0300Z --dry-run --leads 2
+uv run test_init_axis.py --model uk
+```
+
 ## Style
 
 The script is deliberately dense and functional: frozen dataclasses (`SourceFile`, `Diagnostic`,

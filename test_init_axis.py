@@ -16,8 +16,12 @@
 
 The property that matters: forecast_reference_time is pre-populated across the whole window, sorted,
 and stays sorted regardless of ingest order. The ring buffer this replaced failed exactly here.
+
+    uv run test_init_axis.py              # MOGREPS-G, 6-hourly
+    uv run test_init_axis.py --model uk   # MOGREPS-UK, hourly, realization varies per cycle
 """
 
+import argparse
 import importlib.util
 import shutil
 import sys
@@ -58,7 +62,10 @@ _available = None
 def pick_cycles(mog, n: int = 3) -> list[str]:
     global _available
     _available = _available or mog.available_cycles()
-    start = _available[-(n + 1)]
+    # Hourly UK cycles take ~1 h to land and arrive ~1 h apart, so the newest two or three prefixes are
+    # usually still partial; back off far enough that all n are complete.
+    landing = 1 if mog.MODEL.cycle_hours >= 6 else 4
+    start = _available[-(n + landing)]
     origin = mog.cycle_index(start)
     want = [mog.cycle_at(origin, i).strftime("%Y/%m/%d/T%H%MZ") for i in range(n)]
     missing = [c for c in want if c not in _available]
@@ -69,6 +76,12 @@ def pick_cycles(mog, n: int = 3) -> list[str]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", choices=sorted(mog.MODELS), default="g")
+    model = parser.parse_args().model
+    mog.use_model(model)
+    step = mog.MODEL.cycle_hours
+    member, y, x = mog.MEMBER_DIM, mog.Y_DIM, mog.X_DIM
     cycles = pick_cycles(mog, 4)
     mog.window_slots = lambda origin, horizon_hours: PRE_POPULATED
     path = tempfile.mkdtemp(prefix="init-axis-")
@@ -79,7 +92,7 @@ def main() -> None:
                 print(f"(skipping {cycle} to leave slot {i} un-ingested)\n", flush=True)
                 continue
             mog.run(mog.parse_args(
-                ["--cycle", cycle, "--dry-run", "--dry-run-path", path, "--limit", "2", "--leads", "4",
+                ["--model", model, "--cycle", cycle, "--dry-run", "--dry-run-path", path, "--limit", "2", "--leads", "4",
                  "--workers", "8", "--horizon-hours", str(HORIZON)]
             ))
             print(flush=True)
@@ -103,8 +116,8 @@ def main() -> None:
 
         # 2. strictly increasing -- the whole point
         deltas = np.diff(t).astype("timedelta64[h]").astype(int)
-        assert (deltas == 6).all(), f"axis not uniformly 6-hourly: {sorted(set(deltas.tolist()))}"
-        print(f"strictly increasing, uniform 6 h steps across all {len(t)} slots")
+        assert (deltas == step).all(), f"axis not uniformly {step}-hourly: {sorted(set(deltas.tolist()))}"
+        print(f"strictly increasing, uniform {step} h steps across all {len(t)} slots")
 
         # 3. every slot's coordinate equals what the slot arithmetic says it should
         for slot in (0, 1, 2, len(t) // 2, len(t) - 1):
@@ -116,13 +129,23 @@ def main() -> None:
         for i, cycle in enumerate(cycles):
             assert mog.slot_of(cycle, origin) == i, f"{cycle} -> slot {mog.slot_of(cycle, origin)}, expected {i}"
         last = len(cycles) - 1
-        sample = ds[VAR].isel({mog.INIT_DIM: last, mog.LEAD_DIM: 0, "realization": 0}).isel(
-            latitude=slice(0, 64), longitude=slice(0, 64)).load()
+        sample = ds[VAR].isel({mog.INIT_DIM: last, mog.LEAD_DIM: 0, member: 0}).isel(
+            {y: slice(0, 64), x: slice(0, 64)}).load()
         assert np.isfinite(sample).all(), f"slot {last} has fill values; the region write did not land"
-        empty = ds[VAR].isel({mog.INIT_DIM: SKIP, mog.LEAD_DIM: 0, "realization": 0}).isel(
-            latitude=slice(0, 8), longitude=slice(0, 8)).load()
+        empty = ds[VAR].isel({mog.INIT_DIM: SKIP, mog.LEAD_DIM: 0, member: 0}).isel(
+            {y: slice(0, 8), x: slice(0, 8)}).load()
         assert np.isnan(empty).all(), f"skipped slot {SKIP} should read as fill value"
         print(f"grown slot {last} populated (mean {float(sample.mean()):.3f}), skipped slot {SKIP} reads NaN")
+
+        # 4b. per-cycle members: each slot carries its own realization numbers, and an empty slot none
+        if mog.MODEL.per_cycle_members:
+            real = ds["realization"].values
+            ingested_rows = [tuple(real[i]) for i in range(len(cycles)) if i != SKIP]
+            assert all(np.isfinite(r).all() and min(r) >= 0 for r in ingested_rows), f"ingested slots lack realizations: {real[:len(cycles)]}"
+            assert len(set(ingested_rows)) == len(ingested_rows), f"realization repeated across cycles -- written once, not per slot: {ingested_rows}"
+            assert np.isnan(real[SKIP]).all(), f"skipped slot {SKIP} should have no realizations, got {real[SKIP]}"
+            assert np.isnan(real[len(cycles):]).all(), "pre-populated slots past the ingested ones should have no realizations"
+            print(f"realization per slot: {[tuple(int(v) for v in r) for r in ingested_rows]}, skipped slot reads NaN")
 
         # 5. status distinguishes ingested from pending across the same axis
         st = xr.open_zarr(store, group=f"{GROUP}/{mog.STATUS_GROUP}", zarr_format=3, consolidated=False)
@@ -148,6 +171,9 @@ def main() -> None:
         grp = _zarr.open_group(store, path=GROUP, mode="r")
         sess = repo.readonly_session("main")
         for name, arr in sorted(grp.arrays()):
+            if name == "realization" and arr.ndim == 2:
+                assert arr.chunks[0] >= arr.shape[0], f"realization is {arr.shape} in chunks of {arr.chunks}, want one chunk"
+                continue
             if arr.ndim != 1:
                 continue
             nchunks = -(-arr.shape[0] // arr.chunks[0])
@@ -183,19 +209,19 @@ def main() -> None:
         refs_after = sum(m.num_chunk_refs for m in after)
         assert refs_after < refs_before, f"expiry freed no chunk references ({refs_before} -> {refs_after})"
         ds2 = xr.open_zarr(store, group=GROUP, zarr_format=3, consolidated=False)
-        gone = ds2[VAR].isel({mog.INIT_DIM: 0, mog.LEAD_DIM: 0, "realization": 0}).isel(
-            latitude=slice(0, 8), longitude=slice(0, 8)).load()
+        gone = ds2[VAR].isel({mog.INIT_DIM: 0, mog.LEAD_DIM: 0, member: 0}).isel(
+            {y: slice(0, 8), x: slice(0, 8)}).load()
         assert np.isnan(gone).all(), "expired slot should read as fill value"
-        kept = ds2[VAR].isel({mog.INIT_DIM: last, mog.LEAD_DIM: 0, "realization": 0}).isel(
-            latitude=slice(0, 8), longitude=slice(0, 8)).load()
+        kept = ds2[VAR].isel({mog.INIT_DIM: last, mog.LEAD_DIM: 0, member: 0}).isel(
+            {y: slice(0, 8), x: slice(0, 8)}).load()
         assert np.isfinite(kept).all(), "expiry damaged a slot it should not have touched"
         t2 = ds2[mog.INIT_DIM].values
-        assert (np.diff(t2).astype("timedelta64[h]").astype(int) == 6).all(), "axis lost monotonicity on expiry"
+        assert (np.diff(t2).astype("timedelta64[h]").astype(int) == step).all(), "axis lost monotonicity on expiry"
         st2 = xr.open_zarr(store, group=f"{GROUP}/{mog.STATUS_GROUP}", zarr_format=3, consolidated=False)
         assert (st2[VAR].values[0] == mog.STATUS_UNAVAILABLE).all(), "expired slot not flagged unavailable"
         print(f"expired slot 0: freed {freed} arrays, {refs_before} -> {refs_after} refs "
               f"({len(before)} -> {len(after)} shards), reads NaN, flagged unavailable, "
-              f"axis still 6-hourly and slot {last} intact")
+              f"axis still {step}-hourly and slot {last} intact")
         print("\nPASS")
     finally:
         shutil.rmtree(path, ignore_errors=True)

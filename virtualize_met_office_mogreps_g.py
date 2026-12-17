@@ -12,10 +12,11 @@
 #     "zarr>=3",
 # ]
 # ///
-"""Virtualize one MOGREPS-G cycle from s3://met-office-global-ensemble-model-data into an Arraylake repo.
+"""Virtualize one MOGREPS-G or MOGREPS-UK cycle from the Met Office AWS Open Data buckets into an Arraylake repo.
 
 uv run scripts/virtualize_met_office_mogreps_g.py --cycle 2026/09/10/T0000Z --plan
 uv run scripts/virtualize_met_office_mogreps_g.py --cycle 2026/09/10/T0000Z --dry-run --limit 3 --leads 8
+uv run scripts/virtualize_met_office_mogreps_g.py --model uk --cycle 2026/11/12/T0300Z --plan
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import multiprocessing
+import os
 import re
 import sys
 import time
@@ -45,18 +47,14 @@ from virtualizarr.parsers import HDFParser
 from xarray.backends.zarr import FillValueCoder
 from xarray.coding.times import encode_cf_datetime
 
-BUCKET_NAME = "met-office-global-ensemble-model-data"
-BUCKET_URL = f"s3://{BUCKET_NAME}/"
 REGION = "eu-west-2"
-ROOT_PREFIX = "global-ensemble"
 PROD_URI = "https://api.earthmover.io"
 KEY_RE = re.compile(r"^(?P<valid>\d{8}T\d{4}Z)-PT(?P<hours>\d{4})H(?P<minutes>\d{2})M-(?P<slug>.+)\.nc$")
-WINDOW_RE = re.compile(r"-(PT\d{2}H)$")
+WINDOW_RE = re.compile(r"-(PT\d{2}[HM])$")  # G only has hour windows; UK adds -PT15M accumulations
 CYCLE_RE = re.compile(r"^(\d{4})/(\d{2})/(\d{2})/T(\d{2})(\d{2})Z$")
 INIT_DIM = "forecast_reference_time"
 LEAD_DIM = "forecast_period"
 PER_LEAD = frozenset({LEAD_DIM, "time"})
-GRID_DIMS = frozenset({"realization", "latitude", "longitude"})
 ROOT_MESSAGE_SUFFIX = "root attributes"
 
 # The init axis is append-only, never a ring. slot = cycle_index - origin, with no modulo, so array
@@ -67,9 +65,118 @@ ROOT_MESSAGE_SUFFIX = "root attributes"
 # Office retention window ever hold data. An empty slot costs no chunks and, because manifests are
 # split per init time, no manifest either -- expiring a slot deletes its chunk prefix and the shard
 # goes with it. The coordinate entry stays, which is what keeps the axis monotonic forever.
-ORIGIN_CYCLE = "2026/08/15/T0000Z"
-CYCLE_SECONDS = 6 * 3600
-SINGLE_LEVEL_FILES = 11521  # a complete cycle is 14,020 objects; 2,499 of them are level diagnostics
+@dataclass(frozen=True)
+class Model:
+    """Everything that differs between the Met Office ensembles this script virtualizes.
+
+    MOGREPS-G and MOGREPS-UK share a bucket layout, filename convention and file format, so the
+    pipeline is the same; what differs is the cadence, the grid, and how members are numbered.
+    """
+
+    key: str
+    label: str
+    bucket: str
+    root_prefix: str
+    registry_url: str
+    title: str
+    cycle_hours: int
+    # Pinned in root attrs at repo creation, and read back from there afterwards. None means the
+    # seeding ingest must name it with --origin: the UK window turns over hourly, so any fixed date
+    # here would age out of the bucket within a month of being written.
+    origin_cycle: str | None
+    single_level_files: int  # completeness gate; there is no completion marker in the bucket
+    y_dim: str
+    x_dim: str
+    # MOGREPS-UK is time-lagged: each hourly run carries 3 members whose realization numbers rotate
+    # through 0..35 every 12 h. Those numbers belong to the cycle, not the group, so they are stored
+    # as realization(forecast_reference_time, member) over a fixed member index 0..2 instead of as a
+    # static coordinate written once.
+    per_cycle_members: bool
+    data_split_cycles: int
+    default_repo: str
+    default_bucket_nickname: str
+    retention_note: str
+
+
+MODELS = {
+    "g": Model(
+        key="g",
+        label="MOGREPS-G",
+        bucket="met-office-global-ensemble-model-data",
+        root_prefix="global-ensemble",
+        registry_url="https://registry.opendata.aws/met-office-global-ensemble/",
+        title="MOGREPS-G Model Forecast on Global 20 km Standard Grid (virtualized)",
+        cycle_hours=6,
+        origin_cycle="2026/08/15/T0000Z",
+        single_level_files=11521,  # a complete cycle is 14,020 objects; 2,499 of them are level diagnostics
+        y_dim="latitude",
+        x_dim="longitude",
+        per_cycle_members=False,
+        data_split_cycles=4,
+        default_repo="mogreps-g",
+        default_bucket_nickname="met-office-global-ensemble",
+        retention_note="chunk manifests only; source files expire from the Met Office bucket after ~31 days",
+    ),
+    "uk": Model(
+        key="uk",
+        label="MOGREPS-UK",
+        bucket="met-office-uk-ensemble-model-data",
+        root_prefix="uk-ensemble",
+        registry_url="https://registry.opendata.aws/met-office-uk-ensemble/",
+        title="MOGREPS-UK Model Forecast on UK 2.2 km Lambert Azimuthal Equal-Area Grid (virtualized)",
+        cycle_hours=1,
+        origin_cycle=None,
+        single_level_files=11804,  # a complete cycle is 14,330 objects; 2,526 of them are level diagnostics
+        y_dim="projection_y_coordinate",
+        x_dim="projection_x_coordinate",
+        per_cycle_members=True,
+        # 6 hourly cycles per shard: one lagged 18-member ensemble, ~160k refs per surface shard. Every
+        # hourly ingest rewrites the open shard, so this trades shard count against write amplification.
+        data_split_cycles=6,
+        default_repo="mogreps-uk",
+        default_bucket_nickname="met-office-uk-ensemble",
+        retention_note=(
+            "chunk manifests only; source files expire from the Met Office bucket after ~32 days. "
+            "Each cycle holds 3 of the 18 members of the time-lagged ensemble: combine the latest 6 hourly "
+            "cycles for the full ensemble, using realization(forecast_reference_time, member) to identify members"
+        ),
+    ),
+}
+
+
+MODEL: Model | None = None
+
+
+def use_model(key: str) -> Model:
+    """Point the module at one model by rebinding its globals.
+
+    Globals rather than a parameter threaded through every function, so the G pipeline -- and every
+    caller that reads `mog.ORIGIN_CYCLE` or `mog.SINGLE_LEVEL_FILES` -- is untouched. The choice is
+    mirrored into the environment because pool workers are *spawned*: they re-import this module from
+    scratch and would otherwise come up pointing at the default model's bucket.
+
+    A no-op when the model is already selected, so a caller that has overridden a global (the init
+    axis test pins ORIGIN_CYCLE) keeps its override through `run()`.
+    """
+    global MODEL, BUCKET_NAME, BUCKET_URL, ROOT_PREFIX, ORIGIN_CYCLE, CYCLE_SECONDS, SINGLE_LEVEL_FILES
+    global Y_DIM, X_DIM, MEMBER_DIM, GRID_DIMS, DATA_SPLIT_CYCLES
+    if globals().get("MODEL") is not None and MODEL.key == key:
+        return MODEL
+    MODEL = MODELS[key]
+    os.environ["MOGREPS_MODEL"] = key
+    BUCKET_NAME = MODEL.bucket
+    BUCKET_URL = f"s3://{BUCKET_NAME}/"
+    ROOT_PREFIX = MODEL.root_prefix
+    ORIGIN_CYCLE = MODEL.origin_cycle
+    CYCLE_SECONDS = MODEL.cycle_hours * 3600
+    SINGLE_LEVEL_FILES = MODEL.single_level_files
+    Y_DIM, X_DIM = MODEL.y_dim, MODEL.x_dim
+    MEMBER_DIM = "member" if MODEL.per_cycle_members else "realization"
+    GRID_DIMS = frozenset({MEMBER_DIM, Y_DIM, X_DIM})
+    DATA_SPLIT_CYCLES = MODEL.data_split_cycles
+    source_store.cache_clear()
+    registry.cache_clear()
+    return MODEL
 
 # Left to itself xarray derives time units from whatever cycle seeded the array, e.g.
 # "days since 2026-09-12 06:00:00" as int64 -- under which a 12Z cycle is 0.25 days and rounds away.
@@ -83,6 +190,9 @@ CF_CALENDAR = "proleptic_gregorian"
 # Sized well past the axis so it stays a single chunk as the archive grows; a chunk may exceed the
 # array it belongs to, and an int64 chunk this size is 32 KB whether it holds 129 values or 4096.
 COORD_INIT_CHUNK = 4096
+
+# Marks a realization row whose slot has not been ingested; see `members_per_cycle`.
+REALIZATION_FILL = -1
 
 # Population tracking, one uint8 cell per (init, lead) per variable, in a `status` subgroup beside the
 # data. Vocabulary is shared with the other Earthmover archives (see earthmover-public/ifs-hres-archive-2)
@@ -163,7 +273,7 @@ def cycle_time(cycle: str) -> datetime:
 
 
 def cycle_index(cycle: str) -> int:
-    """Global 6-hourly index, so slots are reproducible independent of ingest order."""
+    """Global index in units of the model's cycle length, so slots are reproducible independent of ingest order."""
     return int(cycle_time(cycle).timestamp()) // CYCLE_SECONDS
 
 
@@ -188,7 +298,7 @@ def window_slots(origin: int, horizon_hours: int) -> int:
     """
     end = datetime.now(UTC) + timedelta(hours=horizon_hours)
     end = end.replace(minute=0, second=0, microsecond=0)
-    end += timedelta(hours=(-end.hour) % 6)
+    end += timedelta(hours=(-end.hour) % MODEL.cycle_hours)
     return int((end.timestamp() // CYCLE_SECONDS) - origin) + 1
 
 
@@ -200,6 +310,9 @@ def source_store() -> S3Store:
 @cache
 def registry() -> ObjectStoreRegistry:
     return ObjectStoreRegistry({BUCKET_URL: source_store()})
+
+
+use_model(os.environ.get("MOGREPS_MODEL", "g"))
 
 
 def child_prefixes(prefix: str) -> list[str]:
@@ -262,6 +375,32 @@ def as_lead_slice(vds: xr.Dataset) -> xr.Dataset:
     )
     out[LEAD_DIM].attrs = vds[LEAD_DIM].attrs
     out[INIT_DIM].attrs = vds[INIT_DIM].attrs
+    return members_per_cycle(out) if MODEL.per_cycle_members else out
+
+
+def members_per_cycle(ds: xr.Dataset) -> xr.Dataset:
+    """Move realization numbers onto the init axis, over a fixed member index.
+
+    MOGREPS-UK's 3 members per run are numbered 0..35 in rotation, so the realization coordinate
+    differs every cycle. Left as an index on its own dim it would be static: `on_init_axis` drops it
+    from region writes, so every slot would silently carry the seeding cycle's numbers, and
+    `signature` would hash it into a different group signature each hour. As a coordinate on
+    (forecast_reference_time, member) it is written into each slot with the data instead, and the
+    member index 0..N-1 is the static part.
+    """
+    realization = ds["realization"]
+    out = ds.drop_vars("realization").rename_dims({"realization": MEMBER_DIM})
+    out = out.assign_coords(
+        {
+            MEMBER_DIM: (MEMBER_DIM, np.arange(realization.size, dtype="int32"), {"long_name": "member index within the cycle"}),
+            "realization": ((INIT_DIM, MEMBER_DIM), realization.values[None, :], realization.attrs),
+        }
+    )
+    # Zarr's default fill for int32 is 0, which is itself a realization number: an un-ingested slot
+    # would claim to hold members 0, 0, 0. The attribute alone does not change that -- the array is
+    # created with fill 0 regardless -- so `ensure_capacity` also writes the sentinel into new rows.
+    # One contiguous chunk, like the 1-D coordinates, rather than one 12-byte chunk per init time.
+    out["realization"].encoding.update({"_FillValue": REALIZATION_FILL, "chunks": (COORD_INIT_CHUNK, realization.size)})
     return out
 
 
@@ -298,7 +437,7 @@ def level_dims(ds: xr.Dataset) -> list[str]:
 
 def grid_label(ds: xr.Dataset) -> str:
     levels = "".join(f" {d}={ds.sizes[d]}" for d in level_dims(ds))
-    return f"{ds.sizes['latitude']}x{ds.sizes['longitude']} members={ds.sizes['realization']}{levels}"
+    return f"{ds.sizes[Y_DIM]}x{ds.sizes[X_DIM]} members={ds.sizes[MEMBER_DIM]}{levels}"
 
 
 def signature(diagnostic: Diagnostic, first: xr.Dataset) -> str:
@@ -392,14 +531,14 @@ def build_variable(pool: Executor, placement: Placement, leads: int | None) -> t
 
 def root_attrs(cycle: str, origin: int, slots: int) -> dict[str, object]:
     return {
-        "title": "MOGREPS-G Model Forecast on Global 20 km Standard Grid (virtualized)",
+        "title": MODEL.title,
         "source": BUCKET_URL + f"{ROOT_PREFIX}/",
         "institution": "Met Office",
         "license": "British Crown copyright, Met Office, CC BY-SA 4.0",
-        "registry": "https://registry.opendata.aws/met-office-global-ensemble/",
+        "registry": MODEL.registry_url,
         "layout": (
             "diagnostics that share a lead-time schedule, grid, member list and level axis are merged into one group; "
-            "dims forecast_reference_time, forecast_period, realization, [level,] latitude, longitude"
+            f"dims forecast_reference_time, forecast_period, {MEMBER_DIM}, [level,] {Y_DIM}, {X_DIM}"
         ),
         "rolling_window": (
             "forecast_reference_time is append-only and always sorted: cycle k occupies slot "
@@ -408,10 +547,10 @@ def root_attrs(cycle: str, origin: int, slots: int) -> dict[str, object]:
             "fill value; the status group says which is which."
         ),
         "origin_cycle_index": origin,
-        "origin_cycle": ORIGIN_CYCLE,
+        "origin_cycle": cycle_at(origin, 0).strftime("%Y/%m/%d/T%H%MZ"),
         "initial_window_slots": slots,
         "first_cycle": cycle,
-        "note": "chunk manifests only; source files expire from the Met Office bucket after ~31 days",
+        "note": MODEL.retention_note,
     }
 
 
@@ -424,7 +563,7 @@ def root_attrs(cycle: str, origin: int, slots: int) -> dict[str, object]:
 # those cycles lands, so three superseded versions accumulate before it goes immutable. Backfill can
 # avoid that entirely by committing a whole day at once; the 6-hourly cron cannot, so it leans on
 # regular garbage collection to clear the superseded copies.
-DATA_SPLIT_CYCLES = 4
+# (DATA_SPLIT_CYCLES is per model: 4 for G, see `MODELS`.)
 
 # Manifest fetches in flight during an expiry commit. The saved config says 32 for ingest; expiry
 # rewrites ~50 large shards per `surface` slot, and at 32 that walk truncates against R2 -- the same
@@ -435,7 +574,10 @@ EXPIRE_COMMIT_FETCHES = 4
 # status array -- one chunk per init time -- yields a shard holding a single reference. At 127 slots
 # that was 13,147 shards of ~200 bytes, 56% of every manifest in the repo, for 0.003 GB of content.
 # Left unsplit they are one manifest each: ~103 objects instead of ~13,100.
-UNSPLIT_NAMES = r"^(forecast_reference_time|forecast_period|time|realization|latitude|longitude|latitude_longitude|.*_bnds)$"
+UNSPLIT_NAMES = (
+    r"^(forecast_reference_time|forecast_period|time|realization|member|latitude|longitude|latitude_longitude"
+    r"|projection_x_coordinate|projection_y_coordinate|lambert_azimuthal_equal_area|.*_bnds)$"
+)
 
 
 def manifest_config(commit_fetches: int = 32) -> ic.ManifestConfig:
@@ -490,6 +632,15 @@ def archive_origin(repo: ic.Repository) -> int:
     return int(zarr.open_group(repo.readonly_session("main").store, mode="r").attrs["origin_cycle_index"])
 
 
+def last_written_cycle(repo: ic.Repository) -> str | None:
+    """The most recent cycle committed to main, read off commit metadata. None for an empty repo."""
+    try:
+        ancestry = repo.ancestry(branch="main")
+    except Exception:
+        return None
+    return next(((s.metadata or {}).get("cycle") for s in ancestry if (s.metadata or {}).get("cycle")), None)
+
+
 def written_cycle(repo: ic.Repository, cycle: str) -> bool:
     """Has this cycle already been committed?
 
@@ -508,7 +659,7 @@ def write_root(repo: ic.Repository, cycle: str, origin: int, slots: int) -> None
     # Replace rather than merge: a --fresh reset keeps the old root-attributes snapshot, so merging
     # would leave a repo advertising both this layout and whatever preceded it.
     zarr.open_group(session.store, mode="a").attrs.put(root_attrs(cycle, origin, slots))
-    session.commit(f"MOGREPS-G {cycle}: {ROOT_MESSAGE_SUFFIX}")
+    session.commit(f"{MODEL.label} {cycle}: {ROOT_MESSAGE_SUFFIX}")
 
 
 def init_axis_arrays(group: zarr.Group) -> Iterable[zarr.Array]:
@@ -524,7 +675,8 @@ def on_init_axis(ds: xr.Dataset) -> xr.Dataset:
     A region write rejects variables that share no dimension with the region. The ones that fall out
     here are the static coordinates (latitude, longitude, realization, forecast_period, bounds, grid
     mapping); they are written once at slot 0 and are byte-identical across cycles by construction,
-    since `signature` is what decides two diagnostics may share a group in the first place.
+    since `signature` is what decides two diagnostics may share a group in the first place. A model
+    with per-cycle members keeps realization here: it is on the init axis, see `members_per_cycle`.
     """
     return ds.drop_vars([name for name, var in ds.variables.items() if INIT_DIM not in var.dims])
 
@@ -649,7 +801,11 @@ def ensure_capacity(session: ic.Session, group_name: str, slot: int, origin: int
         arrays += [*init_axis_arrays(group[STATUS_GROUP])]
     for array in arrays:
         if array.shape[0] <= slot:
+            filled = array.shape[0]
             array.resize((slot + 1, *array.shape[1:]))
+            if array.basename == "realization" and array.ndim == 2:
+                # New rows would otherwise read as the array's fill, 0 -- a valid member number.
+                array[filled:] = REALIZATION_FILL
     for path in (group_name, status_group_path(group_name)):
         write_all_init_coords(session, path, origin, slot + 1)
 
@@ -827,7 +983,7 @@ def reset_to_root(repo: ic.Repository) -> None:
 def read_probe(repo: ic.Repository, group: str, name: str, slot: int) -> str:
     ds = xr.open_zarr(repo.readonly_session("main").store, group=group, consolidated=False, zarr_format=3)
     started = time.perf_counter()
-    sample = ds[name].isel({INIT_DIM: slot, LEAD_DIM: 0, "realization": 0}).isel(latitude=slice(0, 128), longitude=slice(0, 128)).load()
+    sample = ds[name].isel({INIT_DIM: slot, LEAD_DIM: 0, MEMBER_DIM: 0}).isel({Y_DIM: slice(0, 128), X_DIM: slice(0, 128)}).load()
     when = str(ds[INIT_DIM].values[slot])[:16]
     return (
         f"{group}/{name}: {ds[name].shape}, {len(ds.data_vars)} variables in group, slot {slot} holds {when}, "
@@ -864,7 +1020,7 @@ def prod_repo(org: str, repo_name: str, nickname: str, storage_nickname: str | N
     repo = client.create_repo(
         full_name,
         bucket_config_nickname=storage_nickname,
-        description="Met Office MOGREPS-G global ensemble, rolling 30-day archive, virtualized from AWS Open Data",
+        description=f"Met Office {MODEL.label} ensemble, rolling 30-day archive, virtualized from AWS Open Data",
         metadata={"type": ["weather", "ensemble", "virtual"], "source": [BUCKET_URL]},
         config=config,
         authorize_virtual_chunk_access={BUCKET_URL: nickname},
@@ -904,8 +1060,36 @@ def resolve_cycle(requested: str | None) -> str:
     raise SystemExit("no complete cycle in the bucket")
 
 
+def pending_cycles(repo: ic.Repository, stale_hours: int = 12) -> list[str]:
+    """Complete cycles newer than the last one committed, oldest first: what an hourly catch-up owes.
+
+    The init axis is append-only, so a cycle the cron misses is never revisited unless something asks
+    for it by name; this is that something. It stops at the first cycle still landing, so slots fill in
+    order. A cycle still incomplete `stale_hours` after its run time is presumed broken at the source
+    and skipped with a warning, so one bad upload cannot wedge the archive.
+    """
+    last = last_written_cycle(repo)
+    if last is None:
+        raise SystemExit("repo has no ingested cycle; seed it with an explicit --origin first")
+    due, now = [], datetime.now(UTC)
+    for cycle in available_cycles():
+        if cycle_index(cycle) <= cycle_index(last):
+            continue
+        count = single_level_count(list_cycle(cycle))
+        if count == SINGLE_LEVEL_FILES:
+            due.append(cycle)
+        elif now - cycle_time(cycle) > timedelta(hours=stale_hours):
+            print(f"{cycle}: {count}/{SINGLE_LEVEL_FILES} single-level files after {stale_hours} h; skipping it", flush=True)
+        else:
+            break
+    return due
+
+
 def run(args: argparse.Namespace) -> int:
     started = time.perf_counter()
+    use_model(args.model)
+    args.repo = args.repo or MODEL.default_repo
+    args.bucket_nickname = args.bucket_nickname or MODEL.default_bucket_nickname
     cycle = resolve_cycle(args.cycle)
     listing = list_cycle(cycle)
     count = single_level_count(listing)
@@ -926,8 +1110,6 @@ def run(args: argparse.Namespace) -> int:
         repo = dry_run_repo(args.dry_run_path) if args.dry_run else prod_repo(args.org, args.repo, args.bucket_nickname, args.storage_nickname, cycle)
         if args.fresh and not args.dry_run:
             reset_to_root(repo)
-        origin = cycle_index(ORIGIN_CYCLE)
-        slot = slot_of(cycle, origin)
         # Seed when there are no arrays, or when the root predates this layout. The second case is what
         # a `--fresh` reset leaves behind: the root-attributes snapshot survives the reset, so a repo
         # built under the old ring layout still carries its attrs and must be re-stamped. A brand new
@@ -938,9 +1120,21 @@ def run(args: argparse.Namespace) -> int:
         else:
             root_now = zarr.open_group(repo.readonly_session("main").store, mode="r").attrs
             seeding = not present or "origin_cycle_index" not in root_now
+        # The origin is fixed at seeding and read back from the repo ever after, so a later change to
+        # the model default (or a stray --origin) cannot shift every slot under existing data.
+        if seeding:
+            origin_cycle = args.origin or ORIGIN_CYCLE
+            if origin_cycle is None:
+                raise SystemExit(f"{MODEL.label} has no default origin; seed the repo with --origin YYYY/MM/DD/THHMMZ")
+            origin = cycle_index(origin_cycle)
+        else:
+            origin = archive_origin(repo)
+            if args.origin and cycle_index(args.origin) != origin:
+                raise SystemExit(f"--origin {args.origin} disagrees with the repo's pinned origin index {origin}")
+        slot = slot_of(cycle, origin)
         if seeding:
             if slot != 0:
-                raise SystemExit(f"repo is empty, so the first ingest must be the origin cycle {ORIGIN_CYCLE}, not {cycle}")
+                raise SystemExit(f"repo is empty, so the first ingest must be the origin cycle {origin_cycle}, not {cycle}")
             if not args.dry_run and (args.limit or args.leads or args.variables):
                 # The cycle that seeds a repo fixes the shape of every shared coordinate, so seeding
                 # with a truncated selection bakes in the wrong forecast_period and every later full
@@ -988,7 +1182,7 @@ def run(args: argparse.Namespace) -> int:
             ensure_capacity(session, group_name, max(slot, slots - 1), origin)
         t_commit = time.perf_counter()
         snapshot = session.commit(
-            f"MOGREPS-G {cycle}: {len(todo)} variables -> slot {slot}",
+            f"{MODEL.label} {cycle}: {len(todo)} variables -> slot {slot}",
             metadata={"cycle": cycle, "slot": slot, "variables": len(todo)},
         )
         print(f"committed slot {slot} as {snapshot} in {time.perf_counter() - t_commit:.0f}s", flush=True)
@@ -1001,9 +1195,11 @@ def run(args: argparse.Namespace) -> int:
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cycle", default=None, help="YYYY/MM/DD/THHMMZ, e.g. 2026/09/10/T0000Z; default is the newest complete cycle")
+    parser.add_argument("--model", choices=sorted(MODELS), default=os.environ.get("MOGREPS_MODEL", "g"), help="g = MOGREPS-G, uk = MOGREPS-UK")
+    parser.add_argument("--origin", default=None, help="archive origin cycle, only used when seeding a repo; default is the model's")
     parser.add_argument("--org", default="metoffice")
-    parser.add_argument("--repo", default="mogreps-g")
-    parser.add_argument("--bucket-nickname", default="met-office-global-ensemble", help="bucket config for the virtual chunk source")
+    parser.add_argument("--repo", default=None, help="default is the model's: mogreps-g or mogreps-uk")
+    parser.add_argument("--bucket-nickname", default=None, help="bucket config for the virtual chunk source; default is the model's")
     parser.add_argument("--storage-nickname", default=None, help="bucket config the repo itself is stored in; default is the org default")
     parser.add_argument("--allow-incomplete", action="store_true", help="ingest a cycle whose files are still landing")
     parser.add_argument("--horizon-hours", type=int, default=40, help="pre-populate the init axis this far past now, at repo creation")
